@@ -7,7 +7,7 @@ It offers both a **modern WebUI interface** and an **interactive command-line in
 
 ---
 
-# 📦 Packaged Textbook Download Area (Updated: September 11, 2026)
+# 📦 Packaged Textbook Download Area (Updated: Dec 6, 2026)
 
 > *Friendly reminder: This is public educational data. Please avoid downloading the entire catalog at once. Downloading over several days helps ease server load for everyone.*
 > *We have migrated to a Cloudflare D1 database backend for better stability.*
