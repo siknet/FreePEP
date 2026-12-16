@@ -4,8 +4,8 @@
 
 ## 七年级
 
-- [中国历史 七年级下册](https://p.20190723.xyz/file/BQACAgUAAyEGAATrEHjgAAIBgGqii3Uq-l8ERqp3gyIyLTaNmhApAAIwIwAC3LgYVeIrGd-tEVZYPQQ.pdf)
-- [中国历史 七年级 上册](https://p.20190723.xyz/file/BQACAgUAAyEGAATrEHjgAAIBfmqiiyECJkuZTbqDYmTmqsSGnPYfAAIvIwAC3LgYVYU_SMEuW7sMPQQ.pdf)
+- [中国历史 七年级下册.pdf](https://p.20190723.xyz/file/r2:r2_1797387649170_amg3xn.pdf)
+- [中国历史 七年级 上册.pdf](https://p.20190723.xyz/file/r2:r2_1797387677584_fm8yvf.pdf)
 - [音乐 七年级下册（五线谱）](https://p.20190723.xyz/file/BQACAgUAAyEGAATrEHjgAAIBfGqiitsb2iwiWxTngNo4SlnUa5MwAAIuIwAC3LgYVZFSkclkWW-pPQQ.pdf)
 - [语文七年级上册](https://p.20190723.xyz/file/BQACAgUAAyEGAATrEHjgAAIBemqibB_JEmS-udxQqRXxEF-vBHulAALdHwAC3LgQVejv4c_VSyxtPQQ.pdf)
 - [语文 七年级下册](https://p.20190723.xyz/file/BQACAgUAAyEGAATrEHjgAAIBeGqia9CAi6SQ3Qsx70icQNLoxRHuAALcHwAC3LgQVY5XjRH1BDfKPQQ.pdf)
