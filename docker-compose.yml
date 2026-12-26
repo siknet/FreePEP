@@ -1,0 +1,9 @@
+services:
+  freepep:
+    build: .
+    container_name: freepep
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./downloads:/app/downloads

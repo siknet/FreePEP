@@ -1,0 +1,43 @@
+name: Bug Report / 问题反馈
+description: 报告下载失败、WAF 滑块异常、WebUI 报错或打包问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈问题！请尽量填写以下信息，帮助快速定位和修复。
+  - type: dropdown
+    id: os
+    attributes:
+      label: 操作系统
+      options:
+        - Windows 10 / 11 (EXE 便携版)
+        - Windows 10 / 11 (源码运行)
+        - macOS (源码运行)
+        - Linux (源码运行)
+    validations:
+      required: true
+  - type: input
+    id: python_version
+    attributes:
+      label: Python 版本（源码运行时填写）
+      placeholder: "例如: Python 3.11.9"
+  - type: input
+    id: book_info
+    attributes:
+      label: 涉及的教材名称或 ID（如适用）
+      placeholder: "例如: 义务教育教科书 语文 七年级 上册 (ID: ...)"
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤
+      placeholder: "请描述你执行了什么操作、期望结果是什么、实际发生了什么。"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 终端控制台或 WebUI 日志输出
+      description: 请粘贴完整的错误堆栈或日志（macOS 用户若遇到下载无文件，请检查是否已运行 playwright install chromium）
+      render: shell

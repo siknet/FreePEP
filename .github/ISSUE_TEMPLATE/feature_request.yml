@@ -1,0 +1,17 @@
+name: Feature Request / 功能建议
+description: 提出新功能想法或体验优化建议
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 想解决什么问题或需求？
+      placeholder: "例如：希望在 WebUI 中支持自定义下载目录 / 支持显示已下载状态..."
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: 期望的实现方式
+      placeholder: "简单描述你希望的操作方式或界面表现。"

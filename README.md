@@ -1,34 +1,50 @@
 # FreePEP 📚 人教社中小学电子教材批量下载器
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![CI Tests](https://github.com/siknet/FreePEP/actions/workflows/ci.yml/badge.svg)](https://github.com/siknet/FreePEP/actions/workflows/ci.yml)
+[![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-blue.svg)](https://www.python.org/)
+[![GitHub Stars](https://img.shields.io/github/stars/siknet/FreePEP?style=social)](https://github.com/siknet/FreePEP)
+
 ## <div align="center"><b><a href="README_EN.md">English</a> | <a href="README.md">简体中文</a></b></div>
 
-**FreePEP** 是一款专为[人民教育出版社中小学电子教材平台](https://jc.pep.com.cn/)开发的自动化教材解析、批量抓取与高清 PDF 合成工具。
+**FreePEP** 是一款专为[人民教育出版社中小学电子教材平台](https://jc.pep.com.cn/)开发的自动化教材解析、批量抓取与无损 PDF 合成工具。
 
-提供**WebUI 界面**与**交互式命令行**，内置全量 780+ 本教材目录（数据截止到2026年08月31日）自动解密引擎与阿里云 WAF 滑块验证码自动破解机制，支持一键下载指定学段、学科、年级的全套教材并自动生成高清 PDF 文件。
+提供 **WebUI 界面**与**交互式命令行**，内置全量 780+ 本教材目录（数据截止到 2026 年 12 月 26 日）自动解密引擎与阿里云 WAF 滑块验证码自动破解机制，支持一键下载指定学段、学科、年级的全套教材并无损合成为高清 PDF 文件。
 
-# 课本打包下载区 更新时间：2026年12月11日
+---
 
-老哥们，都是公开数据，没必要全部下载，哪怕你分几天拉呢，也照顾下其他人吧。？
-已经改用D1数据库了，应该能顶一下。
+## 📦 课本打包下载区（更新时间：2026年12月16日）
 
-**下都下了，点个Star吧**
+> **下都下了，点个 ⭐ Star 吧！**
 
-
-## [小学（六三学制） 课本下载 纯文字版](txtlist.md)  |  [小学（六三学制） 课本下载 图文版](piclist.md)
-## [初中（七-九年级） 课本下载 纯文字版](789txtlist.md)  |  [初中（七-九年级） 课本下载 图文版](789piclist.md)
-## [高中 课本下载 纯文字版](gztxtlist.md)  |  [高中） 课本下载 图文版](gzpiclist.md)
+- **小学（六三学制）**：[纯文字版](txtlist.md) | [图文版](piclist.md)
+- **初中（七-九年级）**：[纯文字版](789txtlist.md) | [图文版](789piclist.md)
+- **高中**：[纯文字版](gztxtlist.md) | [图文版](gzpiclist.md)
 
 
 ---
-# 2026/09/19 FreePEP v1.4 增加了高清模式和单元测试
+## 🆕 更新日志
+
+### 2026/12/26 FreePEP v1.5 性能、稳定性与工程化全面升级
+* ⚡ **下载引擎提速**：支持线程级 Playwright 浏览器复用，并在过盾后通过 Cookie 直连（`httpx`）高速拉取页面切片，大幅减少重复启动浏览器的开销。
+* 📦 **无损低内存 PDF 合成**：改用 `img2pdf` 直接无损封装 JPEG 原图并采用 `.tmp` 原子写入（异常自动回退 Pillow），消除多本并发合成时的内存暴涨与残缺 PDF 风险；完善 `--hd` 高清模式在 `large` 不可用（403/软404）时的自动降级逻辑。
+* 🖥️ **WebUI 离线化与可观测性升级**：移除外部 Tailwind CDN 依赖实现纯离线渲染；新增可折叠实时运行日志面板、已下载状态标识、仅看未下载筛选、清空队列与失败一键重试，并加固 XSS 转义与路径安全。
+* 🐳 **Docker & 自动发布流水线**：新增 `Dockerfile` / `docker-compose.yml` 一键容器化部署，新增 GitHub Actions 自动构建 `FreePEP-Windows-x64.zip` Release 工作流与 Issue 反馈模板。
+
+<details>
+<summary>查看历史版本 (v1.4)</summary>
+
+* **2026/09/19 FreePEP v1.4**：增加了高清模式（`--hd`）与 `pytest` 单元测试套件。
+
+</details>
 
   
 ## ✨ 核心特性
 
 - 🎯 **双操作模式**：
-  - **现代化 WebUI 界面**：全响应式布局，还原官网层级筛选体验，支持复选框一键批量下载、实时进度条展示与本地保存目录快捷打开。
+  - **现代化 WebUI 界面**：全离线内置样式（不依赖外部 CDN），还原官网层级筛选体验，支持已下载状态标识、实时运行日志面板、队列管理与失败一键重试。
   - **交互式 CLI 终端**：支持数字菜单导航选择与命令行参数直达（脚本集成与服务器环境友好）。
-  - 📦 **高清单页下载与 PDF 合成**：自动探测各教材实际总页数，批量下载高分辨率原始 JPG，并通过 Pillow 库自动合成为标准 PDF 文件。
+- ⚡ **高速抓取与无损 PDF 合成**：自动探测各教材实际总页数，复用浏览器实例并结合 Cookie 直连高速拉取原图，通过 `img2pdf` 无损低内存合成为标准 PDF 文件。
 
 
 ---
@@ -39,7 +55,7 @@
 ![](https://img.wemd.app/1788139668274_4n5d28.png)
 
 ---
-### CLI 网页端
+### CLI 命令行端
 ![](https://img.wemd.app/1788139734008_2tmuak.png)
 
 
@@ -143,6 +159,17 @@ python download_all.py --nj "一年级"
 
 ---
 
+### 启动办法四：使用 Docker 一键部署（推荐 NAS / 服务器 / macOS 用户）
+
+```bash
+# 使用 docker compose 一键构建并启动 WebUI（默认端口 8000，PDF 保存至 ./downloads）
+docker compose up -d --build
+```
+
+启动后浏览器访问 `http://127.0.0.1:8000` 即可使用。
+
+---
+
 ## 📦 一键打包为 Windows 独立 EXE 发行版
 
 如果您想将本项目打包成 **脱离 Python 环境** 的独立绿色软件包发布给普通用户，只需执行工作区自带的一键打包脚本：
@@ -165,17 +192,18 @@ python build_exe.py
 
 ```text
 FreePEP/
-├── pep_core.py          # 核心底层库（AES 解密、Playwright 爬取、PDF 合成）
-├── webui.py             # FastAPI WebUI 服务器与一体化前端界面
+├── pep_core.py          # 核心底层库（AES 解密、Playwright 过盾、Cookie 直连、img2pdf 无损合成）
+├── webui.py             # FastAPI WebUI 服务器与离线一体化前端界面
 ├── cli.py               # 交互式与参数化 CLI 终端下载器
 ├── download_all.py      # 按「学段/年级」层级全量下载脚本（支持断点续传与缓存清理）
 ├── build_exe.py         # 一键打包发布 Windows EXE 独立便携包脚本
-├── pep_crawler.py       # 命令行测试与示例下载脚本
 ├── pep_catalog.json     # 全量教材元数据本地缓存（自动生成）
+├── tests/               # 单元测试套件 (pytest)
 ├── requirements.txt     # 项目 Python 依赖清单
-├── README.md            # 项目使用说明文档
-├── temp_pages/          # 图片下载临时缓存目录（下载后自动清理/保留）
-└── downloads/           # 生成的高清 PDF 默认存放目录
+├── README.md            # 中文说明文档
+├── README_EN.md         # 英文说明文档
+├── temp_pages/          # 图片下载临时缓存目录（下载后自动清理）
+└── downloads/           # 生成的 PDF 默认存放目录
 ```
 
 ---

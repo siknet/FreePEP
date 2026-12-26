@@ -31,15 +31,14 @@ import argparse
 import threading
 from typing import List
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from pep_core import PepCatalog, PepDownloader, normalize_xd, get_base_dir
-
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8")
-
-
-def sanitize_filename(name: str) -> str:
-    """过滤文件名中的非法字符"""
-    return re.sub(r'[\/:*?"<>|]', '_', name).strip()
+from pep_core import (
+    PepCatalog,
+    PepDownloader,
+    normalize_xd,
+    get_base_dir,
+    sanitize_filename,
+    is_valid_pdf,
+)
 
 
 def is_match_xd(b_xd: str, b_xdtype: str, target_xds: List[str]) -> bool:
@@ -70,6 +69,8 @@ def run_download_all(output_dir: str = "./downloads",
     print("      📚 人民教育出版社 (PEP) 全量教材多线程层级下载器")
     print("=" * 70)
 
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     # 1. 获取全量教材目录数据
     print("[*] 正在加载教材全量目录数据...")
     all_books = PepCatalog.fetch_and_decrypt_all()
@@ -145,7 +146,7 @@ def run_download_all(output_dir: str = "./downloads",
         expected_pdf = os.path.join(target_dir, f"{safe_title}.pdf")
 
         # 检查是否已存在完整 PDF
-        if os.path.exists(expected_pdf) and os.path.getsize(expected_pdf) > 50000:
+        if is_valid_pdf(expected_pdf):
             with lock:
                 processed_count += 1
                 skipped_count += 1
@@ -193,14 +194,17 @@ def run_download_all(output_dir: str = "./downloads",
 
     indexed_books = list(enumerate(books_to_download, 1))
 
-    # 使用线程池并发下载
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = [executor.submit(process_single_book, item) for item in indexed_books]
-        for f in as_completed(futures):
-            try:
-                f.result()
-            except Exception:
-                pass
+    # 使用线程池并发下载，并在结束时统一关闭各线程复用的浏览器实例
+    try:
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = [executor.submit(process_single_book, item) for item in indexed_books]
+            for f in as_completed(futures):
+                try:
+                    f.result()
+                except Exception:
+                    pass
+    finally:
+        downloader.close()
 
     elapsed = time.time() - start_time
     elapsed_min = round(elapsed / 60, 1)

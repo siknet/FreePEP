@@ -12,7 +12,13 @@ import sys
 import os
 import argparse
 from typing import List, Dict
-from pep_core import PepCatalog, PepDownloader, XD_ORDER, XK_ORDER_PREFIX, NJ_ORDER, sort_xk_key, sort_nj_key
+from pep_core import (
+    PepCatalog,
+    PepDownloader,
+    sort_xk_key,
+    sort_nj_key,
+    sanitize_filename,
+)
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -150,27 +156,25 @@ def interactive_mode():
     out_dir = os.path.abspath("./downloads")
     print(f"\n🚀 即将开始下载 {len(to_download)} 本教材 ({'高清版本' if is_high_res else '普通版本'})，基础保存目录: {out_dir}")
     print(f"🌲 采用「学段 ➔ 年级」两层子目录分类保存 (已存在 PDF 自动跳过)")
-    downloader = PepDownloader(headless=True, output_dir=out_dir)
+    with PepDownloader(headless=True, output_dir=out_dir) as downloader:
+        for idx, b in enumerate(to_download, 1):
+            xd = b.get("xd", "其他学段")
+            nj = (b.get("nj") or "通用").strip() or "通用"
+            safe_xd = sanitize_filename(xd, "其他学段")
+            safe_nj = sanitize_filename(nj, "通用")
+            sub_dir = os.path.join(safe_xd, safe_nj)
 
-    for idx, b in enumerate(to_download, 1):
-        xd = b.get("xd", "其他学段")
-        nj = (b.get("nj") or "通用").strip() or "通用"
-        import re
-        safe_xd = re.sub(r'[\/:*?"<>|]', '_', xd).strip()
-        safe_nj = re.sub(r'[\/:*?"<>|]', '_', nj).strip()
-        sub_dir = os.path.join(safe_xd, safe_nj)
-
-        print(f"\n==================================================")
-        print(f"[{idx}/{len(to_download)}] [{safe_xd}/{safe_nj}] 《{b.get('title')}》")
-        print(f"==================================================")
-        downloader.download_book(
-            book_id=b["id"],
-            custom_title=b.get("title"),
-            sub_dir=sub_dir,
-            skip_if_exists=True,
-            clean_temp=True,
-            high_res=is_high_res
-        )
+            print(f"\n==================================================")
+            print(f"[{idx}/{len(to_download)}] [{safe_xd}/{safe_nj}] 《{b.get('title')}》")
+            print(f"==================================================")
+            downloader.download_book(
+                book_id=b["id"],
+                custom_title=b.get("title"),
+                sub_dir=sub_dir,
+                skip_if_exists=True,
+                clean_temp=True,
+                high_res=is_high_res
+            )
 
     print("\n🎉 全部选定任务执行完毕！")
 
@@ -200,7 +204,6 @@ def cli_args_mode(args):
             return
 
     out_dir = os.path.abspath(args.output)
-    downloader = PepDownloader(headless=True, output_dir=out_dir)
     use_tree = not args.flat
     is_high_res = args.high_res
 
@@ -208,23 +211,23 @@ def cli_args_mode(args):
     print(f"🌲 目录结构: {'按「学段/年级」两层子目录' if use_tree else '全部平铺在根目录'}")
     print(f"🖼️ 图像规格: {'高清大图模式 (large)' if is_high_res else '普通模式 (mobile)'}")
 
-    for idx, b in enumerate(matched, 1):
-        sub_dir = None
-        if use_tree:
-            import re
-            safe_xd = re.sub(r'[\/:*?"<>|]', '_', b.get("xd", "其他学段")).strip()
-            safe_nj = re.sub(r'[\/:*?"<>|]', '_', (b.get("nj") or "通用").strip() or "通用").strip()
-            sub_dir = os.path.join(safe_xd, safe_nj)
+    with PepDownloader(headless=True, output_dir=out_dir) as downloader:
+        for idx, b in enumerate(matched, 1):
+            sub_dir = None
+            if use_tree:
+                safe_xd = sanitize_filename(b.get("xd", "其他学段"), "其他学段")
+                safe_nj = sanitize_filename((b.get("nj") or "通用").strip() or "通用", "通用")
+                sub_dir = os.path.join(safe_xd, safe_nj)
 
-        print(f"\n[{idx}/{len(matched)}] 正在下载: 《{b.get('title')}》...")
-        downloader.download_book(
-            book_id=b["id"],
-            custom_title=b.get("title"),
-            sub_dir=sub_dir,
-            skip_if_exists=True,
-            clean_temp=True,
-            high_res=is_high_res
-        )
+            print(f"\n[{idx}/{len(matched)}] 正在下载: 《{b.get('title')}》...")
+            downloader.download_book(
+                book_id=b["id"],
+                custom_title=b.get("title"),
+                sub_dir=sub_dir,
+                skip_if_exists=True,
+                clean_temp=True,
+                high_res=is_high_res
+            )
 
     print(f"\n🎉 下载完成！文件已保存至: {out_dir}")
 

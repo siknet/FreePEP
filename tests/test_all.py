@@ -25,19 +25,23 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
+from PIL import Image
 from pep_core import (
     normalize_xd,
     sort_xd_key,
     sort_xk_key,
     sort_nj_key,
     map_book_xd,
+    sanitize_filename,
+    is_valid_pdf,
+    merge_images_to_pdf,
     PepCatalog,
     PepDownloader,
     XD_ORDER,
     XK_ORDER_PREFIX,
     NJ_ORDER,
 )
-from download_all import sanitize_filename, is_match_xd
+from download_all import is_match_xd
 from webui import app
 
 
@@ -95,6 +99,27 @@ def test_map_book_xd(meta, expected):
 def test_sanitize_filename():
     assert sanitize_filename('test/book:name*1') == "test_book_name_1"
     assert sanitize_filename('test/book:name*1?"<>|') == "test_book_name_1_____"
+    assert sanitize_filename("") == "untitled"
+
+
+def test_is_valid_pdf_and_merge_images():
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        # 无效或过小的文件应返回 False
+        bad_pdf = os.path.join(tmp_dir, "bad.pdf")
+        with open(bad_pdf, "wb") as f:
+            f.write(b"not a pdf" * 300)
+        assert is_valid_pdf(bad_pdf) is False
+
+        # 生成两张真实 JPEG 图片并用 img2pdf 无损合成
+        img1 = os.path.join(tmp_dir, "1.jpg")
+        img2 = os.path.join(tmp_dir, "2.jpg")
+        Image.new("RGB", (200, 300), color=(255, 0, 0)).save(img1, "JPEG")
+        Image.new("RGB", (200, 300), color=(0, 0, 255)).save(img2, "JPEG")
+
+        out_pdf = os.path.join(tmp_dir, "merged.pdf")
+        assert merge_images_to_pdf([img1, img2], out_pdf) is True
+        assert is_valid_pdf(out_pdf) is True
+        assert not os.path.exists(f"{out_pdf}.tmp")
 
 
 # ==========================================
@@ -224,6 +249,7 @@ def test_webui_api_books():
     data = response.json()
     assert "books" in data
     assert data["total"] > 0
+    assert "downloaded" in data["books"][0]
 
 
 def test_webui_api_status():
@@ -232,3 +258,16 @@ def test_webui_api_status():
     data = response.json()
     assert "is_running" in data
     assert "queue_len" in data
+    assert "completed_count" in data
+    assert "failed_count" in data
+    assert "recent_logs" in data
+
+
+def test_webui_queue_and_offline_html():
+    assert client.post("/api/clear_queue").status_code == 200
+    assert client.post("/api/retry_failed").status_code == 200
+
+    html_resp = client.get("/")
+    assert html_resp.status_code == 200
+    assert "cdn.tailwindcss.com" not in html_resp.text
+    assert "logBox" in html_resp.text

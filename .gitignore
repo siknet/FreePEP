@@ -1,2 +1,28 @@
-/build
-/dist
+# Build & distribution
+/build/
+/dist/
+*.egg-info/
+
+# Python cache & test artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Runtime generated data
+downloads/
+temp_pages/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

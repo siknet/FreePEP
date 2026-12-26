@@ -7,10 +7,10 @@ It offers both a **modern WebUI interface** and an **interactive command-line in
 
 ---
 
-# 📦 Packaged Textbook Download Area (Updated: Dec 6, 2026)
+# 📦 Packaged Textbook Download Area (Updated: Dec 11, 2026)
 
-> *Friendly reminder: This is public educational data. Please avoid downloading the entire catalog at once. Downloading over several days helps ease server load for everyone.*
-> *We have migrated to a Cloudflare D1 database backend for better stability.*
+> [!TIP]
+> Friendly reminder: This is public educational data. Please avoid downloading the entire catalog at once. Downloading over several days helps ease server load for everyone. We have migrated to a Cloudflare D1 database backend for better stability.
 > 
 > **If this project helps you, please consider giving it a ⭐ Star!**
 
@@ -143,6 +143,16 @@ python download_all.py --nj "一年级"
 * ⚡ **Smart Resume & Skip**: Already completed textbooks are **instantly skipped**, allowing seamless resumes if interrupted without redundant downloads.
 * 🧹 **Automatic Cleanup**: Temporary page slices are purged right after the PDF is assembled, saving disk space.
 * 💬 **Clean Output**: Suppresses verbose per-page logs; prints clean status updates only when a textbook finishes or is skipped.
+
+---
+
+### Launch Option 3: Docker Deployment (Recommended for NAS / Server / macOS)
+
+```bash
+docker compose up -d --build
+```
+
+Then open `http://127.0.0.1:8000` in your browser. Downloaded PDFs are saved to `./downloads`.
 
 ---
 

@@ -1,5 +1,7 @@
 playwright>=1.40.0
 Pillow>=10.0.0
+img2pdf>=0.5.1
 cryptography>=41.0.0
 fastapi>=0.100.0
 uvicorn>=0.22.0
+httpx>=0.25.0

@@ -1,23 +1,29 @@
 """
 人教社电子教材 WebUI 管理与下载系统 (webui.py)
-基于 FastAPI + TailwindCSS 构建，提供与原版网站一致的可视化筛选与一键批量下载体验。
+基于 FastAPI 构建，自带离线样式与实时日志面板，提供与原版网站一致的可视化筛选与一键批量下载体验。
 """
 
 import os
 import sys
 import time
-import json
-import asyncio
+import socket
+import subprocess
 import webbrowser
 import threading
 from typing import List, Dict, Optional
 from pydantic import BaseModel
 import uvicorn
-from fastapi import FastAPI, BackgroundTasks, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi import FastAPI
+from fastapi.responses import HTMLResponse
 
-from pep_core import PepCatalog, PepDownloader, XD_ORDER, XK_ORDER_PREFIX, NJ_ORDER, get_base_dir, normalize_xd
+from pep_core import (
+    PepCatalog,
+    PepDownloader,
+    get_base_dir,
+    normalize_xd,
+    sanitize_filename,
+    is_valid_pdf,
+)
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -27,10 +33,26 @@ app = FastAPI(title="人教社电子教材下载器")
 DOWNLOAD_DIR = os.path.join(get_base_dir(), "downloads")
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
-# 全局任务状态管理
+
+def get_book_pdf_path(book: Dict) -> tuple[str, str]:
+    """计算教材在本地的归档子目录与完整 PDF 路径"""
+    xd = normalize_xd(book.get("xd", "其他学段"))
+    nj = (book.get("nj") or "通用").strip() or "通用"
+    safe_xd = sanitize_filename(xd, "其他学段")
+    safe_nj = sanitize_filename(nj, "通用")
+    safe_title = sanitize_filename(book.get("title", f"book_{book.get('id', '')}"))
+    sub_dir = os.path.join(safe_xd, safe_nj)
+    pdf_path = os.path.join(DOWNLOAD_DIR, sub_dir, f"{safe_title}.pdf")
+    return sub_dir, pdf_path
+
+
 class TaskManager:
+    """后台下载队列与状态管理器"""
+
     def __init__(self):
         self.queue: List[Dict] = []
+        self.failed_books: List[Dict] = []
+        self.completed_count = 0
         self.is_running = False
         self.current_book: Optional[Dict] = None
         self.current_page = 0
@@ -50,15 +72,18 @@ class TaskManager:
             return {
                 "is_running": self.is_running,
                 "queue_len": len(self.queue),
+                "completed_count": self.completed_count,
+                "failed_count": len(self.failed_books),
                 "current_book": self.current_book,
                 "current_page": self.current_page,
                 "total_pages": self.total_pages,
                 "progress_percent": int((self.current_page / self.total_pages * 100)) if self.total_pages > 0 else 0,
                 "status_text": self.status_text,
-                "recent_logs": self.logs[-25:]
+                "recent_logs": self.logs[-60:],
             }
 
-    def add_tasks(self, books: List[Dict], high_res: bool = False):
+    def add_tasks(self, books: List[Dict], high_res: bool = False) -> int:
+        added = 0
         with self._lock:
             existing_ids = {b["id"] for b in self.queue}
             if self.current_book:
@@ -69,13 +94,30 @@ class TaskManager:
                     item["_high_res"] = high_res
                     self.queue.append(item)
                     existing_ids.add(b["id"])
+                    added += 1
         quality_str = "高清模式" if high_res else "普通模式"
-        self.log(f"[*] 已添加 {len(books)} 本教材至下载队列 ({quality_str})。")
+        self.log(f"[*] 已添加 {added} 本教材至下载队列 ({quality_str})。")
+        return added
+
+    def clear_queue(self) -> int:
+        with self._lock:
+            cleared = len(self.queue)
+            self.queue.clear()
+        self.log(f"[*] 已清空待下载队列（共移除 {cleared} 本）。")
+        return cleared
+
+    def retry_failed(self) -> int:
+        with self._lock:
+            to_retry = list(self.failed_books)
+            self.failed_books.clear()
+        if not to_retry:
+            return 0
+        return self.add_tasks(to_retry, high_res=bool(to_retry[0].get("_high_res", False)))
 
     def run_worker(self):
-        """后台单线程顺序执行下载队列中的教材"""
-        downloader = PepDownloader(headless=True, output_dir=DOWNLOAD_DIR)
-        
+        """后台单线程顺序执行下载队列中的教材（复用浏览器实例）"""
+        downloader = PepDownloader(headless=True, output_dir=DOWNLOAD_DIR, reuse_browser=True)
+
         while True:
             book_to_download = None
             with self._lock:
@@ -91,7 +133,14 @@ class TaskManager:
                     self.is_running = False
                     self.current_page = 0
                     self.total_pages = 0
-                    self.status_text = "所有任务已完成"
+                    if self.failed_books:
+                        self.status_text = (
+                            f"任务结束（成功 {self.completed_count} 本，失败 {len(self.failed_books)} 本，请查看下方日志）"
+                        )
+                    elif self.completed_count > 0:
+                        self.status_text = f"所有任务已完成（共 {self.completed_count} 本）"
+                    else:
+                        self.status_text = "空闲中"
 
             if not book_to_download:
                 time.sleep(1)
@@ -107,17 +156,15 @@ class TaskManager:
                 self.log(txt)
 
             try:
-                import re
-                xd = normalize_xd(book_to_download.get("xd", "其他学段"))
-                nj = (book_to_download.get("nj") or "通用").strip() or "通用"
-                safe_xd = re.sub(r'[\/:*?"<>|]', '_', xd).strip()
-                safe_nj = re.sub(r'[\/:*?"<>|]', '_', nj).strip()
-                sub_dir = os.path.join(safe_xd, safe_nj)
+                sub_dir, _ = get_book_pdf_path(book_to_download)
                 is_high_res = book_to_download.get("_high_res", False)
 
-                self.log(f"==================================================")
-                self.log(f"[*] 开始下载教材: [{safe_xd}/{safe_nj}] 《{book_to_download.get('title')}》 ({'高清版' if is_high_res else '普通版'})")
-                downloader.download_book(
+                self.log("=" * 50)
+                self.log(
+                    f"[*] 开始下载教材: [{sub_dir}] 《{book_to_download.get('title')}》 "
+                    f"({'高清版' if is_high_res else '普通版'})"
+                )
+                result_pdf = downloader.download_book(
                     book_id=book_to_download["id"],
                     custom_title=book_to_download.get("title"),
                     sub_dir=sub_dir,
@@ -125,17 +172,24 @@ class TaskManager:
                     log_cb=log_callback,
                     skip_if_exists=True,
                     clean_temp=True,
-                    high_res=is_high_res
+                    high_res=is_high_res,
                 )
+                with self._lock:
+                    if result_pdf and is_valid_pdf(result_pdf):
+                        self.completed_count += 1
+                    else:
+                        self.failed_books.append(book_to_download)
+                        self.logs.append(f"[-] 下载未生成有效 PDF：《{book_to_download.get('title')}》")
             except Exception as e:
-                self.log(f"[-] 下载异常: {e}")
+                with self._lock:
+                    self.failed_books.append(book_to_download)
+                self.log(f"[-] 下载异常 ({book_to_download.get('title')}): {e}")
 
-            time.sleep(1)
+            time.sleep(0.5)
 
 
 task_manager = TaskManager()
 
-# 启动后台下载线程
 worker_thread = threading.Thread(target=task_manager.run_worker, daemon=True)
 worker_thread.start()
 
@@ -160,19 +214,25 @@ def get_structure():
 
 @app.post("/api/books")
 def list_books(query: FilterQuery):
-    """根据条件筛选教材列表"""
+    """根据条件筛选教材列表，并附带本地已下载状态"""
     books = PepCatalog.filter_books(
         xd=query.xd,
         xk=query.xk,
         nj=query.nj,
-        keyword=query.keyword
+        keyword=query.keyword,
     )
-    return {"total": len(books), "books": books}
+    enriched = []
+    for b in books:
+        item = dict(b)
+        _, pdf_path = get_book_pdf_path(b)
+        item["downloaded"] = is_valid_pdf(pdf_path)
+        enriched.append(item)
+    return {"total": len(enriched), "books": enriched}
 
 
 @app.get("/api/status")
 def get_download_status():
-    """轮询当前下载状态"""
+    """轮询当前下载状态与最近日志"""
     return task_manager.get_status()
 
 
@@ -181,9 +241,24 @@ def add_download(req: BatchDownloadRequest):
     """提交下载请求"""
     all_books = {b["id"]: b for b in PepCatalog.fetch_and_decrypt_all()}
     selected = [all_books[bid] for bid in req.book_ids if bid in all_books]
+    added = 0
     if selected:
-        task_manager.add_tasks(selected, high_res=bool(req.high_res))
-    return {"status": "ok", "added_count": len(selected)}
+        added = task_manager.add_tasks(selected, high_res=bool(req.high_res))
+    return {"status": "ok", "added_count": added}
+
+
+@app.post("/api/clear_queue")
+def clear_queue():
+    """清空等待队列"""
+    cleared = task_manager.clear_queue()
+    return {"status": "ok", "cleared": cleared}
+
+
+@app.post("/api/retry_failed")
+def retry_failed():
+    """重试所有失败任务"""
+    retried = task_manager.retry_failed()
+    return {"status": "ok", "retried": retried}
 
 
 @app.post("/api/refresh_catalog")
@@ -200,22 +275,21 @@ def refresh_catalog():
 def clear_cache():
     """清理本地临时缓存图片"""
     try:
-        res = PepCatalog.clear_cache_files()
-        return res
+        return PepCatalog.clear_cache_files()
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
 
 @app.post("/api/open_folder")
 def open_download_folder():
-    """在资源管理器中打开下载文件夹"""
+    """在资源管理器中安全打开下载文件夹"""
     try:
         if sys.platform == "win32":
             os.startfile(DOWNLOAD_DIR)
         elif sys.platform == "darwin":
-            os.system(f'open "{DOWNLOAD_DIR}"')
+            subprocess.Popen(["open", DOWNLOAD_DIR])
         else:
-            os.system(f'xdg-open "{DOWNLOAD_DIR}"')
+            subprocess.Popen(["xdg-open", DOWNLOAD_DIR])
         return {"status": "ok"}
     except Exception as e:
         return {"status": "error", "message": str(e)}
@@ -223,143 +297,273 @@ def open_download_folder():
 
 @app.get("/", response_class=HTMLResponse)
 def index_page():
-    """返回一体化前端页面"""
-    html_content = """
-<!DOCTYPE html>
+    """返回离线可用的单文件前端页面"""
+    return """<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>人教社中小学电子教材下载系统</title>
-    <script src="https://cdn.tailwindcss.com"></script>
     <style>
-        .custom-scrollbar::-webkit-scrollbar { width: 6px; height: 6px; }
-        .custom-scrollbar::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 4px; }
-        .custom-scrollbar::-webkit-scrollbar-track { background: #f1f5f9; }
+        :root {
+            --bg: #f8fafc;
+            --card: #ffffff;
+            --border: #e2e8f0;
+            --text: #1e293b;
+            --muted: #64748b;
+            --primary: #2563eb;
+            --primary-hover: #1d4ed8;
+            --primary-soft: #eff6ff;
+            --danger: #dc2626;
+            --danger-bg: #fef2f2;
+            --success: #059669;
+            --success-bg: #ecfdf5;
+            --amber: #d97706;
+        }
+        * { box-sizing: border-box; }
+        body {
+            margin: 0;
+            background: var(--bg);
+            color: var(--text);
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+            min-height: 100vh;
+            display: flex;
+            flex-direction: column;
+        }
+        .header {
+            background: var(--card);
+            border-bottom: 1px solid var(--border);
+            position: sticky;
+            top: 0;
+            z-index: 30;
+            box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+        }
+        .container { max-width: 1280px; margin: 0 auto; padding: 0 16px; width: 100%; }
+        .header-inner {
+            display: flex; align-items: center; justify-content: space-between;
+            padding: 12px 0; gap: 12px; flex-wrap: wrap;
+        }
+        .brand { display: flex; align-items: center; gap: 10px; }
+        .brand-icon { font-size: 26px; }
+        .brand h1 { margin: 0; font-size: 18px; font-weight: 700; color: #0f172a; }
+        .brand p { margin: 2px 0 0; font-size: 12px; color: var(--muted); }
+        .btn-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+        button {
+            font-family: inherit; cursor: pointer; border-radius: 7px;
+            font-size: 12px; font-weight: 500; transition: all 0.15s ease;
+        }
+        .btn {
+            padding: 6px 12px; background: #f1f5f9; color: #334155;
+            border: 1px solid #cbd5e1; display: inline-flex; align-items: center; gap: 4px;
+        }
+        .btn:hover:not(:disabled) { background: #e2e8f0; }
+        .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+        .btn-danger { background: var(--danger-bg); color: var(--danger); border-color: #fecaca; }
+        .btn-danger:hover:not(:disabled) { background: #fee2e2; }
+        .btn-primary {
+            padding: 7px 14px; background: var(--primary); color: #fff;
+            border: 1px solid var(--primary); display: inline-flex; align-items: center; gap: 6px;
+        }
+        .btn-primary:hover:not(:disabled) { background: var(--primary-hover); }
+        .btn-primary:disabled { background: #cbd5e1; border-color: #cbd5e1; cursor: not-allowed; }
+
+        main { padding: 20px 0 40px; flex: 1; display: flex; flex-direction: column; gap: 18px; }
+        .panel {
+            background: var(--card); border: 1px solid var(--border);
+            border-radius: 12px; padding: 16px; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+        }
+        .progress-panel { border-color: #bfdbfe; display: flex; flex-direction: column; gap: 10px; }
+        .progress-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+        .status-title { font-size: 14px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+        .status-meta { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+        .progress-track { width: 100%; height: 10px; background: #f1f5f9; border-radius: 999px; overflow: hidden; }
+        .progress-fill { height: 100%; background: var(--primary); border-radius: 999px; transition: width 0.25s ease; width: 0%; }
+        .progress-bottom { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
+
+        .log-box {
+            margin-top: 4px; background: #0f172a; color: #cbd5e1;
+            border-radius: 8px; padding: 10px 12px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+            font-size: 12px; line-height: 1.5; max-height: 180px; overflow-y: auto;
+            display: none;
+        }
+        .log-box.open { display: block; }
+        .log-line-err { color: #f87171; }
+        .log-line-ok { color: #34d399; }
+        .log-line-warn { color: #fbbf24; }
+
+        .search-wrap { position: relative; margin-bottom: 14px; }
+        .search-input {
+            width: 100%; padding: 10px 14px 10px 36px; border: 1px solid #cbd5e1;
+            border-radius: 8px; font-size: 14px; outline: none; transition: border-color 0.15s;
+        }
+        .search-input:focus { border-color: var(--primary); box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12); }
+        .search-icon { position: absolute; left: 12px; top: 50%; transform: translateY(-50%); color: #94a3b8; font-size: 14px; }
+
+        .filter-row {
+            display: flex; align-items: flex-start; gap: 10px;
+            padding-top: 10px; margin-top: 10px; border-top: 1px solid #f1f5f9;
+        }
+        .filter-row:first-of-type { border-top: none; padding-top: 0; margin-top: 0; }
+        .filter-label { font-size: 12px; font-weight: 600; color: var(--muted); white-space: nowrap; padding-top: 6px; width: 46px; }
+        .pill-list { display: flex; flex-wrap: wrap; gap: 6px; max-height: 100px; overflow-y: auto; }
+        .pill {
+            padding: 4px 10px; font-size: 12px; border-radius: 6px;
+            background: #f1f5f9; border: 1px solid #e2e8f0; color: #334155;
+        }
+        .pill:hover { background: #e2e8f0; }
+        .pill.active { background: var(--primary); border-color: var(--primary); color: #fff; font-weight: 600; }
+
+        .toolbar {
+            display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+            gap: 12px; padding: 12px 16px; font-size: 12px;
+        }
+        .toolbar-left, .toolbar-right { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+        .check-label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; }
+        .hd-toggle {
+            background: #f8fafc; border: 1px solid var(--border); padding: 5px 10px; border-radius: 6px;
+        }
+
+        .grid {
+            display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px;
+        }
+        @media (max-width: 1024px) { .grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+        @media (max-width: 768px) { .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+        @media (max-width: 480px) { .grid { grid-template-columns: 1fr; } }
+
+        .book-card {
+            background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+            padding: 12px; display: flex; flex-direction: column; justify-content: space-between;
+            gap: 10px; position: relative; transition: box-shadow 0.15s, border-color 0.15s;
+        }
+        .book-card:hover { box-shadow: 0 4px 12px rgba(15, 23, 42, 0.07); }
+        .book-card.selected { border-color: var(--primary); box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.15); }
+        .card-check { position: absolute; top: 16px; left: 16px; z-index: 10; width: 16px; height: 16px; cursor: pointer; }
+        .downloaded-badge {
+            position: absolute; top: 16px; right: 16px; z-index: 10;
+            background: var(--success-bg); color: var(--success); border: 1px solid #a7f3d0;
+            font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 999px;
+        }
+        .cover-wrap {
+            aspect-ratio: 3 / 4; background: #f1f5f9; border-radius: 8px;
+            overflow: hidden; display: flex; align-items: center; justify-content: center;
+        }
+        .cover-wrap img { width: 100%; height: 100%; object-fit: contain; padding: 4px; }
+        .tags { display: flex; flex-wrap: wrap; gap: 4px; }
+        .tag { font-size: 11px; font-weight: 500; padding: 2px 6px; border-radius: 4px; }
+        .tag-xd { background: #eff6ff; color: #2563eb; }
+        .tag-xk { background: #ecfdf5; color: #059669; }
+        .tag-nj { background: #f5f3ff; color: #7c3aed; }
+        .book-title {
+            margin: 0; font-size: 13px; font-weight: 600; color: #1e293b; line-height: 1.45;
+            display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+        }
+        .card-actions {
+            padding-top: 8px; border-top: 1px solid #f1f5f9;
+            display: flex; align-items: center; justify-content: space-between;
+        }
+        .read-link { font-size: 12px; color: var(--muted); text-decoration: none; }
+        .read-link:hover { color: var(--primary); }
+        .empty-state { grid-column: 1 / -1; text-align: center; padding: 48px 16px; color: #94a3b8; font-size: 14px; }
+        .spin { display: inline-block; animation: spin 1s linear infinite; }
+        @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
     </style>
 </head>
-<body class="bg-slate-50 text-slate-800 min-h-screen flex flex-col font-sans">
-    
-    <!-- 顶部导航栏 -->
-    <header class="bg-white border-b border-slate-200 sticky top-0 z-30 shadow-sm">
-        <div class="max-w-7xl mx-auto px-4 py-3 flex items-center justify-between">
-            <div class="flex items-center space-x-3">
-                <span class="text-2xl">📚</span>
+<body>
+    <header class="header">
+        <div class="container header-inner">
+            <div class="brand">
+                <span class="brand-icon">📚</span>
                 <div>
-                    <h1 class="text-lg font-bold text-slate-900 leading-tight">人教社电子教材下载器</h1>
-                    <p class="text-xs text-slate-500">免滑块验证 · 批量抓取 · 自动合成高清 PDF</p>
+                    <h1>人教社电子教材下载器</h1>
+                    <p>免滑块验证 · 无损 PDF 合成 · 支持离线界面与断点续传</p>
                 </div>
             </div>
-            
-            <div class="flex items-center space-x-2">
-                <button onclick="clearCache()" id="clearCacheBtn" class="px-3 py-1.5 text-xs font-medium bg-red-50 hover:bg-red-100 text-red-700 rounded-md transition flex items-center space-x-1 border border-red-200" title="删除临时页面下载缓存">
-                    <span>🗑️ 清理缓存</span>
-                </button>
-                <button onclick="refreshCatalog()" id="refreshBtn" class="px-3 py-1.5 text-xs font-medium bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-md transition flex items-center space-x-1 border border-slate-300">
-                    <span id="refreshIcon">🔄</span> <span>同步最新目录</span>
-                </button>
-                <button onclick="openDownloadFolder()" class="px-3 py-1.5 text-xs font-medium bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-md transition flex items-center space-x-1 border border-slate-300">
-                    <span>📁 打开保存目录</span>
-                </button>
+            <div class="btn-group">
+                <button onclick="clearCache()" id="clearCacheBtn" class="btn btn-danger" title="删除临时页面下载缓存">🗑️ 清理缓存</button>
+                <button onclick="refreshCatalog()" id="refreshBtn" class="btn"><span id="refreshIcon">🔄</span> 同步最新目录</button>
+                <button onclick="openDownloadFolder()" class="btn">📁 打开保存目录</button>
             </div>
         </div>
     </header>
 
-    <!-- 主体区域 -->
-    <main class="max-w-7xl mx-auto px-4 py-6 flex-1 w-full space-y-6">
-        
-        <!-- 任务进度横幅 (有任务时显示) -->
-        <div id="progressBanner" class="bg-white border border-blue-200 rounded-xl p-4 shadow-sm space-y-3">
-            <div class="flex items-center justify-between">
-                <div class="flex items-center space-x-2">
-                    <span id="spinner" class="animate-spin text-blue-600 text-lg hidden">⚙️</span>
-                    <span class="text-sm font-semibold text-slate-800" id="currentTaskTitle">当前状态: 空闲中</span>
+    <main class="container">
+        <section class="panel progress-panel">
+            <div class="progress-top">
+                <div class="status-title">
+                    <span id="spinner" class="spin" style="display:none;">⚙️</span>
+                    <span id="currentTaskTitle">当前状态: 空闲中</span>
                 </div>
-                <div class="text-xs text-slate-500">
-                    队列等待: <span id="queueCount" class="font-bold text-blue-600">0</span> 本
+                <div class="status-meta">
+                    <span>队列等待: <b id="queueCount" style="color:var(--primary);">0</b> 本</span>
+                    <span>已完成: <b id="completedCount" style="color:var(--success);">0</b> 本</span>
+                    <span id="failedWrap" style="display:none;">失败: <b id="failedCount" style="color:var(--danger);">0</b> 本
+                        <button onclick="retryFailed()" class="btn" style="padding:2px 8px;margin-left:4px;">🔁 重试失败</button>
+                    </span>
+                    <button onclick="clearQueue()" id="clearQueueBtn" class="btn" style="display:none;padding:2px 8px;">🧹 清空队列</button>
+                    <button onclick="toggleLogs()" id="toggleLogBtn" class="btn" style="padding:2px 8px;">📜 查看日志</button>
                 </div>
             </div>
-            
-            <div class="w-full bg-slate-100 rounded-full h-2.5 overflow-hidden">
-                <div id="progressBar" class="bg-blue-600 h-2.5 rounded-full transition-all duration-300" style="width: 0%"></div>
+
+            <div class="progress-track">
+                <div id="progressBar" class="progress-fill"></div>
             </div>
-            
-            <div class="flex justify-between text-xs text-slate-500">
+
+            <div class="progress-bottom">
                 <span id="statusDetail">就绪</span>
                 <span id="progressPercent">0%</span>
             </div>
-        </div>
 
-        <!-- 筛选与搜索卡片 -->
-        <div class="bg-white border border-slate-200 rounded-xl p-5 shadow-sm space-y-4">
-            
-            <!-- 搜索框 -->
-            <div class="relative">
-                <input type="text" id="searchInput" placeholder="全局搜索教材（例如：必修一、高一语文、道德与法治...）" 
-                       class="w-full pl-10 pr-4 py-2.5 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent transition"
+            <div id="logBox" class="log-box"></div>
+        </section>
+
+        <section class="panel">
+            <div class="search-wrap">
+                <span class="search-icon">🔍</span>
+                <input type="text" id="searchInput" class="search-input"
+                       placeholder="全局搜索教材（例如：必修一、高一语文、道德与法治...）"
                        oninput="onSearchChange()">
-                <span class="absolute left-3.5 top-3 text-slate-400">🔍</span>
             </div>
 
-            <!-- 学段过滤 -->
-            <div class="flex items-start space-x-2">
-                <span class="text-xs font-semibold text-slate-500 whitespace-nowrap pt-1.5 w-14">学段：</span>
-                <div id="xdPills" class="flex flex-wrap gap-1.5">
-                    <button class="pill-btn active px-3 py-1 text-xs rounded-md bg-blue-600 text-white" onclick="selectXd('全部')">全部</button>
-                </div>
+            <div class="filter-row">
+                <span class="filter-label">学段：</span>
+                <div id="xdPills" class="pill-list"></div>
+            </div>
+            <div class="filter-row">
+                <span class="filter-label">学科：</span>
+                <div id="xkPills" class="pill-list"></div>
+            </div>
+            <div class="filter-row">
+                <span class="filter-label">年级：</span>
+                <div id="njPills" class="pill-list"></div>
+            </div>
+        </section>
+
+        <section class="panel toolbar">
+            <div class="toolbar-left">
+                <label class="check-label">
+                    <input type="checkbox" id="selectAllCheckbox" onchange="toggleSelectAll()">
+                    <span style="font-weight:600;">全选当前筛选</span>
+                </label>
+                <label class="check-label">
+                    <input type="checkbox" id="hideDownloadedToggle" onchange="renderBookGrid(); updateSelectionUI();">
+                    <span>仅看未下载</span>
+                </label>
+                <span style="color:var(--muted);">已找到 <b id="totalBooksCount" style="color:var(--text);">0</b> 本教材</span>
+                <span style="color:var(--muted);">已选中 <b id="selectedCount" style="color:var(--primary);">0</b> 本</span>
             </div>
 
-            <!-- 学科过滤 -->
-            <div class="flex items-start space-x-2 border-t border-slate-100 pt-3">
-                <span class="text-xs font-semibold text-slate-500 whitespace-nowrap pt-1.5 w-14">学科：</span>
-                <div id="xkPills" class="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto custom-scrollbar">
-                    <button class="pill-btn active px-3 py-1 text-xs rounded-md bg-blue-600 text-white" onclick="selectXk('全部')">全部</button>
-                </div>
+            <div class="toolbar-right">
+                <label class="check-label hd-toggle" title="开启后将抓取 large 高清切片原图（若该教材无高清原图则自动降级为普通版）">
+                    <input type="checkbox" id="highResToggle">
+                    <span>🌟 下载高清原图版本 (large)</span>
+                </label>
+                <button onclick="downloadSelected()" id="batchBtn" disabled class="btn-primary">
+                    📥 一键批量下载已选教材
+                </button>
             </div>
+        </section>
 
-            <!-- 年级过滤 -->
-            <div class="flex items-start space-x-2 border-t border-slate-100 pt-3">
-                <span class="text-xs font-semibold text-slate-500 whitespace-nowrap pt-1.5 w-14">年级：</span>
-                <div id="njPills" class="flex flex-wrap gap-1.5">
-                    <button class="pill-btn active px-3 py-1 text-xs rounded-md bg-blue-600 text-white" onclick="selectNj('全部')">全部</button>
-                </div>
-            </div>
-
-        </div>
-
-        <!-- 操作与教材列表 -->
-        <div class="space-y-4">
-            
-            <!-- 批量操作条 -->
-            <div class="flex flex-wrap items-center justify-between gap-3 bg-white border border-slate-200 px-4 py-3 rounded-lg text-xs">
-                <div class="flex items-center space-x-4">
-                    <label class="flex items-center space-x-2 cursor-pointer select-none">
-                        <input type="checkbox" id="selectAllCheckbox" onchange="toggleSelectAll()" class="rounded text-blue-600 focus:ring-blue-500">
-                        <span class="font-medium text-slate-700">全选当前筛选</span>
-                    </label>
-                    <span class="text-slate-500">已找到 <b id="totalBooksCount" class="text-slate-900">0</b> 本教材</span>
-                    <span class="text-slate-500">已选中 <b id="selectedCount" class="text-blue-600">0</b> 本</span>
-                </div>
-                
-                <div class="flex items-center space-x-3">
-                    <label class="flex items-center space-x-1.5 cursor-pointer select-none bg-slate-50 hover:bg-slate-100 border border-slate-200 px-2.5 py-1 rounded text-slate-700 font-medium transition" title="开启后将抓取 large 高清切片原图（若该教材无高清原图则自动降级为普通版）">
-                        <input type="checkbox" id="highResToggle" class="rounded text-blue-600 focus:ring-blue-500">
-                        <span>🌟 下载高清原图版本 (large)</span>
-                    </label>
-                    <button onclick="downloadSelected()" id="batchBtn" disabled
-                            class="px-4 py-1.5 bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-medium rounded-md shadow-sm transition flex items-center space-x-1.5">
-                        <span>📥 一键批量下载已选教材</span>
-                    </button>
-                </div>
-            </div>
-
-            <!-- 教材卡片网格 -->
-            <div id="bookGrid" class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
-                <!-- 动态填充卡片 -->
-            </div>
-
-        </div>
-
+        <section id="bookGrid" class="grid"></section>
     </main>
 
     <script>
@@ -370,8 +574,17 @@ def index_page():
         let currentSearch = "";
         let currentBooks = [];
         let selectedBookIds = new Set();
+        let logsOpen = false;
 
-        // 页面初始化
+        function escapeHtml(str) {
+            return String(str ?? "")
+                .replace(/&/g, "&amp;")
+                .replace(/</g, "&lt;")
+                .replace(/>/g, "&gt;")
+                .replace(/"/g, "&quot;")
+                .replace(/'/g, "&#39;");
+        }
+
         async function init() {
             const res = await fetch('/api/structure');
             structure = await res.json();
@@ -380,25 +593,29 @@ def index_page():
             setInterval(pollStatus, 1500);
         }
 
-        function renderFilters() {
-            // 渲染学段（后端已严格按规定排序）
-            const xdContainer = document.getElementById('xdPills');
-            const xds = ["全部", ...Object.keys(structure)];
-            xdContainer.innerHTML = xds.map(xd => `
-                <button onclick="selectXd('${xd}')" class="pill-xd px-2.5 py-1 text-xs rounded-md border transition ${xd === currentXd ? 'bg-blue-600 border-blue-600 text-white font-medium' : 'bg-slate-100 hover:bg-slate-200 border-slate-200 text-slate-700'}">${xd}</button>
-            `).join('');
+        function renderPillGroup(containerId, items, activeValue, onSelect) {
+            const container = document.getElementById(containerId);
+            container.innerHTML = "";
+            items.forEach(val => {
+                const btn = document.createElement("button");
+                btn.className = "pill" + (val === activeValue ? " active" : "");
+                btn.textContent = val;
+                btn.addEventListener("click", () => onSelect(val));
+                container.appendChild(btn);
+            });
+        }
 
-            // 渲染学科（后端已按规定排序：语文、数学、英语...）
-            const xkContainer = document.getElementById('xkPills');
+        function renderFilters() {
+            const xds = ["全部", ...Object.keys(structure)];
+            renderPillGroup("xdPills", xds, currentXd, selectXd);
+
             let subjects = [];
             if (currentXd === "全部") {
                 const sSet = new Set();
                 Object.values(structure).forEach(item => item.subjects.forEach(s => sSet.add(s)));
-                // 保持学科定制优先排序
                 const orderPrefix = ['语文', '数学', '英语', '物理', '化学', '历史', '思想政治', '地理', '生物学', '音乐', '道德与法治'];
                 subjects = ["全部", ...Array.from(sSet).sort((a, b) => {
-                    const ia = orderPrefix.indexOf(a);
-                    const ib = orderPrefix.indexOf(b);
+                    const ia = orderPrefix.indexOf(a), ib = orderPrefix.indexOf(b);
                     if (ia !== -1 && ib !== -1) return ia - ib;
                     if (ia !== -1) return -1;
                     if (ib !== -1) return 1;
@@ -407,20 +624,15 @@ def index_page():
             } else {
                 subjects = ["全部", ...(structure[currentXd]?.subjects || [])];
             }
-            xkContainer.innerHTML = subjects.map(xk => `
-                <button onclick="selectXk('${xk}')" class="pill-xk px-2.5 py-1 text-xs rounded-md border transition ${xk === currentXk ? 'bg-blue-600 border-blue-600 text-white font-medium' : 'bg-slate-100 hover:bg-slate-200 border-slate-200 text-slate-700'}">${xk}</button>
-            `).join('');
+            renderPillGroup("xkPills", subjects, currentXk, selectXk);
 
-            // 渲染年级（后端已按规定排序：一年级、二年级...）
-            const njContainer = document.getElementById('njPills');
             let grades = [];
             if (currentXd === "全部") {
                 const gSet = new Set();
                 Object.values(structure).forEach(item => item.grades.forEach(g => gSet.add(g)));
                 const orderNj = ['一年级', '二年级', '三年级', '四年级', '五年级', '六年级', '七年级', '八年级', '九年级', '三年级;四年级', '五年级;六年级', '专项', '必修', '选择性必修'];
                 grades = ["全部", ...Array.from(gSet).sort((a, b) => {
-                    const ia = orderNj.indexOf(a);
-                    const ib = orderNj.indexOf(b);
+                    const ia = orderNj.indexOf(a), ib = orderNj.indexOf(b);
                     if (ia !== -1 && ib !== -1) return ia - ib;
                     if (ia !== -1) return -1;
                     if (ib !== -1) return 1;
@@ -429,9 +641,7 @@ def index_page():
             } else {
                 grades = ["全部", ...(structure[currentXd]?.grades || [])];
             }
-            njContainer.innerHTML = grades.map(nj => `
-                <button onclick="selectNj('${nj}')" class="pill-nj px-2.5 py-1 text-xs rounded-md border transition ${nj === currentNj ? 'bg-blue-600 border-blue-600 text-white font-medium' : 'bg-slate-100 hover:bg-slate-200 border-slate-200 text-slate-700'}">${nj}</button>
-            `).join('');
+            renderPillGroup("njPills", grades, currentNj, selectNj);
         }
 
         async function selectXd(xd) {
@@ -467,79 +677,67 @@ def index_page():
             const res = await fetch('/api/books', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    xd: currentXd,
-                    xk: currentXk,
-                    nj: currentNj,
-                    keyword: currentSearch
-                })
+                body: JSON.stringify({ xd: currentXd, xk: currentXk, nj: currentNj, keyword: currentSearch })
             });
             const data = await res.json();
-            currentBooks = data.books;
-            document.getElementById('totalBooksCount').innerText = currentBooks.length;
+            currentBooks = data.books || [];
             renderBookGrid();
             updateSelectionUI();
         }
 
+        function getVisibleBooks() {
+            const hideDownloaded = document.getElementById('hideDownloadedToggle')?.checked;
+            return hideDownloaded ? currentBooks.filter(b => !b.downloaded) : currentBooks;
+        }
+
         function renderBookGrid() {
             const grid = document.getElementById('bookGrid');
-            if (currentBooks.length === 0) {
-                grid.innerHTML = `
-                    <div class="col-span-full py-12 text-center text-slate-400 text-sm">
-                        没有找到符合条件的教材，请尝试重置筛选条件或更改搜索词。
-                    </div>
-                `;
+            const visibleBooks = getVisibleBooks();
+            document.getElementById('totalBooksCount').innerText = visibleBooks.length;
+
+            if (visibleBooks.length === 0) {
+                grid.innerHTML = '<div class="empty-state">没有找到符合条件的教材，请尝试重置筛选条件或更改搜索词。</div>';
                 return;
             }
 
-            grid.innerHTML = currentBooks.map(b => {
+            grid.innerHTML = visibleBooks.map(b => {
                 const isSelected = selectedBookIds.has(b.id);
+                const safeId = escapeHtml(b.id);
+                const safeTitle = escapeHtml(b.title);
+                const safeThumb = escapeHtml(b.thumb || 'https://www.pep.com.cn/images/bg_hp_pep2022.png');
                 return `
-                <div class="bg-white border ${isSelected ? 'border-blue-500 ring-2 ring-blue-100' : 'border-slate-200'} rounded-xl p-3 shadow-sm hover:shadow-md transition flex flex-col justify-between space-y-3 relative group">
-                    
-                    <!-- 勾选框 -->
-                    <div class="absolute top-4 left-4 z-10">
-                        <input type="checkbox" ${isSelected ? 'checked' : ''} onchange="toggleBookSelection('${b.id}')"
-                               class="w-4 h-4 text-blue-600 rounded border-slate-300 focus:ring-blue-500 cursor-pointer">
-                    </div>
-
-                    <div class="space-y-2">
-                        <!-- 封面 -->
-                        <div class="aspect-[3/4] bg-slate-100 rounded-lg overflow-hidden flex items-center justify-center relative">
-                            <img src="${b.thumb || 'https://www.pep.com.cn/images/bg_hp_pep2022.png'}" 
-                                 alt="${b.title}" 
-                                 class="w-full h-full object-contain p-1"
+                <div class="book-card ${isSelected ? 'selected' : ''}" data-id="${safeId}">
+                    <input type="checkbox" class="card-check" ${isSelected ? 'checked' : ''} data-action="toggle" data-id="${safeId}">
+                    ${b.downloaded ? '<span class="downloaded-badge">✅ 已下载</span>' : ''}
+                    <div>
+                        <div class="cover-wrap">
+                            <img src="${safeThumb}" alt="${safeTitle}" loading="lazy"
                                  onerror="this.src='https://jc.pep.com.cn/img/banner_pc.18312502.png'">
                         </div>
-
-                        <!-- 标签 -->
-                        <div class="flex flex-wrap gap-1">
-                            <span class="px-1.5 py-0.5 bg-blue-50 text-blue-600 text-[10px] font-medium rounded">${b.xd}</span>
-                            <span class="px-1.5 py-0.5 bg-emerald-50 text-emerald-600 text-[10px] font-medium rounded">${b.xk}</span>
-                            <span class="px-1.5 py-0.5 bg-purple-50 text-purple-600 text-[10px] font-medium rounded">${b.nj}${b.cc || ''}</span>
+                        <div class="tags" style="margin-top:8px;">
+                            <span class="tag tag-xd">${escapeHtml(b.xd)}</span>
+                            <span class="tag tag-xk">${escapeHtml(b.xk)}</span>
+                            <span class="tag tag-nj">${escapeHtml(b.nj)}${escapeHtml(b.cc || '')}</span>
                         </div>
-
-                        <!-- 标题 -->
-                        <h3 class="text-xs font-semibold text-slate-800 line-clamp-2 leading-relaxed" title="${b.title}">
-                            ${b.title}
-                        </h3>
+                        <h3 class="book-title" style="margin-top:6px;" title="${safeTitle}">${safeTitle}</h3>
                     </div>
-
-                    <!-- 操作栏 -->
-                    <div class="pt-2 border-t border-slate-100 flex items-center justify-between">
-                        <a href="https://book.pep.com.cn/${b.id}/" target="_blank" class="text-xs text-slate-500 hover:text-blue-600 transition">
-                            👁️ 在线阅读
-                        </a>
-                        <button onclick="downloadSingle('${b.id}')" 
-                                class="px-2.5 py-1 bg-slate-100 hover:bg-blue-600 hover:text-white text-slate-700 text-xs font-medium rounded transition">
-                            📥 下载 PDF
-                        </button>
+                    <div class="card-actions">
+                        <a href="https://book.pep.com.cn/${encodeURIComponent(b.id)}/" target="_blank" rel="noopener" class="read-link">👁️ 在线阅读</a>
+                        <button class="btn" data-action="download" data-id="${safeId}">📥 下载 PDF</button>
                     </div>
-
-                </div>
-                `;
+                </div>`;
             }).join('');
         }
+
+        document.getElementById('bookGrid').addEventListener('change', (e) => {
+            if (e.target.dataset.action === 'toggle') {
+                toggleBookSelection(e.target.dataset.id);
+            }
+        });
+        document.getElementById('bookGrid').addEventListener('click', (e) => {
+            const btn = e.target.closest('button[data-action="download"]');
+            if (btn) downloadSingle(btn.dataset.id);
+        });
 
         function toggleBookSelection(id) {
             if (selectedBookIds.has(id)) selectedBookIds.delete(id);
@@ -550,11 +748,11 @@ def index_page():
 
         function toggleSelectAll() {
             const selectAll = document.getElementById('selectAllCheckbox').checked;
-            if (selectAll) {
-                currentBooks.forEach(b => selectedBookIds.add(b.id));
-            } else {
-                currentBooks.forEach(b => selectedBookIds.delete(b.id));
-            }
+            const visibleBooks = getVisibleBooks();
+            visibleBooks.forEach(b => {
+                if (selectAll) selectedBookIds.add(b.id);
+                else selectedBookIds.delete(b.id);
+            });
             renderBookGrid();
             updateSelectionUI();
         }
@@ -564,12 +762,8 @@ def index_page():
             document.getElementById('selectedCount').innerText = count;
             document.getElementById('batchBtn').disabled = (count === 0);
             const selectAllCheckbox = document.getElementById('selectAllCheckbox');
-            if (currentBooks.length > 0) {
-                const allSelected = currentBooks.every(b => selectedBookIds.has(b.id));
-                selectAllCheckbox.checked = allSelected;
-            } else {
-                selectAllCheckbox.checked = false;
-            }
+            const visibleBooks = getVisibleBooks();
+            selectAllCheckbox.checked = visibleBooks.length > 0 && visibleBooks.every(b => selectedBookIds.has(b.id));
         }
 
         async function downloadSingle(id) {
@@ -597,10 +791,29 @@ def index_page():
             pollStatus();
         }
 
+        async function clearQueue() {
+            await fetch('/api/clear_queue', { method: 'POST' });
+            pollStatus();
+        }
+
+        async function retryFailed() {
+            await fetch('/api/retry_failed', { method: 'POST' });
+            pollStatus();
+        }
+
+        function toggleLogs() {
+            logsOpen = !logsOpen;
+            const box = document.getElementById('logBox');
+            const btn = document.getElementById('toggleLogBtn');
+            box.classList.toggle('open', logsOpen);
+            btn.textContent = logsOpen ? '📜 收起日志' : '📜 查看日志';
+            if (logsOpen) box.scrollTop = box.scrollHeight;
+        }
+
         async function refreshCatalog() {
             const btn = document.getElementById('refreshBtn');
             const icon = document.getElementById('refreshIcon');
-            icon.classList.add('animate-spin');
+            icon.classList.add('spin');
             btn.disabled = true;
             try {
                 const res = await fetch('/api/refresh_catalog', { method: 'POST' });
@@ -614,23 +827,18 @@ def index_page():
             } catch (e) {
                 alert('[-] 网络请求异常: ' + e);
             } finally {
-                icon.classList.remove('animate-spin');
+                icon.classList.remove('spin');
                 btn.disabled = false;
             }
         }
 
         async function clearCache() {
-            if (!confirm('确定要清理本地下载临时缓存（temp_pages）吗？\\n这不会影响已生成的 PDF 文件。')) {
-                return;
-            }
+            if (!confirm('确定要清理本地下载临时缓存（temp_pages）吗？\\n这不会影响已生成的 PDF 文件。')) return;
             try {
                 const res = await fetch('/api/clear_cache', { method: 'POST' });
                 const data = await res.json();
-                if (data.status === 'ok') {
-                    alert(`✅ ${data.message}`);
-                } else {
-                    alert('[-] 清理失败: ' + data.message);
-                }
+                if (data.status === 'ok') alert(`✅ ${data.message}`);
+                else alert('[-] 清理失败: ' + data.message);
             } catch (e) {
                 alert('[-] 清理失败: ' + e);
             }
@@ -640,14 +848,26 @@ def index_page():
             await fetch('/api/open_folder', { method: 'POST' });
         }
 
+        let lastWasRunning = false;
         async function pollStatus() {
             try {
                 const res = await fetch('/api/status');
                 const st = await res.json();
-                
+
                 document.getElementById('queueCount').innerText = st.queue_len;
+                document.getElementById('completedCount').innerText = st.completed_count || 0;
                 document.getElementById('spinner').style.display = st.is_running ? 'inline-block' : 'none';
-                
+                document.getElementById('clearQueueBtn').style.display = st.queue_len > 0 ? 'inline-flex' : 'none';
+
+                const failedWrap = document.getElementById('failedWrap');
+                if (st.failed_count > 0) {
+                    failedWrap.style.display = 'inline-flex';
+                    document.getElementById('failedCount').innerText = st.failed_count;
+                    if (!logsOpen) toggleLogs();
+                } else {
+                    failedWrap.style.display = 'none';
+                }
+
                 if (st.current_book) {
                     document.getElementById('currentTaskTitle').innerText = `正在下载: 《${st.current_book.title}》`;
                     document.getElementById('statusDetail').innerText = `${st.status_text} (${st.current_page}/${st.total_pages} 页)`;
@@ -655,25 +875,40 @@ def index_page():
                     document.getElementById('currentTaskTitle').innerText = `当前状态: ${st.status_text}`;
                     document.getElementById('statusDetail').innerText = st.is_running ? '正在处理...' : '就绪';
                 }
-                
+
                 document.getElementById('progressBar').style.width = `${st.progress_percent}%`;
                 document.getElementById('progressPercent').innerText = `${st.progress_percent}%`;
+
+                const logBox = document.getElementById('logBox');
+                if (Array.isArray(st.recent_logs)) {
+                    const wasAtBottom = logBox.scrollHeight - logBox.scrollTop - logBox.clientHeight < 30;
+                    logBox.innerHTML = st.recent_logs.map(line => {
+                        let cls = '';
+                        if (line.includes('[-]') || line.includes('失败') || line.includes('异常')) cls = 'log-line-err';
+                        else if (line.includes('[✔]') || line.includes('[+]') || line.includes('成功')) cls = 'log-line-ok';
+                        else if (line.includes('[!]')) cls = 'log-line-warn';
+                        return `<div class="${cls}">${escapeHtml(line)}</div>`;
+                    }).join('');
+                    if (wasAtBottom && logsOpen) logBox.scrollTop = logBox.scrollHeight;
+                }
+
+                if (lastWasRunning && !st.is_running) {
+                    fetchBooks();
+                }
+                lastWasRunning = st.is_running;
             } catch (e) {}
         }
 
         window.onload = init;
     </script>
 </body>
-</html>
-    """
-    return html_content
+</html>"""
 
 
 def main():
-    import socket
     def is_port_in_use(p):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            return s.connect_ex(('127.0.0.1', p)) == 0
+            return s.connect_ex(("127.0.0.1", p)) == 0
 
     default_port = 8000 if not is_port_in_use(8000) else 8080
     port = int(os.environ.get("PORT", default_port))
@@ -682,10 +917,8 @@ def main():
     print("      🚀 人教社电子教材 WebUI 服务器正在启动...")
     print(f"      🔗 请在浏览器打开: {url}")
     print("=" * 65)
-    
-    # 自动打开默认浏览器
+
     threading.Timer(1.5, lambda: webbrowser.open(url)).start()
-    
     uvicorn.run(app, host="127.0.0.1", port=port, log_level="info")
 
 
