@@ -31,10 +31,6 @@ jobs:
         run: |
           pytest -v tests/
 
-      - name: Install Playwright Chromium
-        run: |
-          playwright install chromium
-
       - name: Build portable package
         run: |
           python build_exe.py
